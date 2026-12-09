@@ -323,13 +323,6 @@
 
             // Start resilient raw Uint8Array reader loop.
             readSerialLoop();
-
-            // Give ESP32 a brief settle window after port open, then push the full sorted currency list.
-            setTimeout(() => {
-                if (serialPort === port && keepReading) {
-                    sendCurrencyListOverSerial();
-                }
-            }, 200);
         } catch (err) {
             serialPort = null;
             keepReading = false;
@@ -399,19 +392,31 @@
                 continue;
             }
 
-            let reader = null;
-            try {
-                reader = serialPort.readable.getReader();
-                activeReader = reader;
+            const reader = serialPort.readable.getReader();
+            activeReader = reader;
 
+            try {
                 while (keepReading && serialPort) {
-                    const { value, done } = await reader.read();
-                    if (done) {
+                    let result;
+                    try {
+                        result = await reader.read();
+                    } catch (readErr) {
+                        if (!keepReading) {
+                            break;
+                        }
+                        // Never call disconnectUSB() on read errors (FramingError, ParityError, BreakError, NetworkError: Break received).
+                        const errName = readErr && readErr.name ? readErr.name : "Error";
+                        const errMsg = readErr && readErr.message ? readErr.message : String(readErr);
+                        appendSerialLog("warn", "[READ ERR]", `Ignored ${errName}: ${errMsg}; continuing read loop.`);
+                        lineBuffer = "";
                         break;
                     }
-                    if (value && value.length > 0) {
-                        const chunkText = decoder.decode(value, { stream: true });
-                        lineBuffer += chunkText;
+
+                    if (result.done) {
+                        break;
+                    }
+                    if (result.value && result.value.length > 0) {
+                        lineBuffer += decoder.decode(result.value, { stream: true });
                         let newlineIdx;
                         while ((newlineIdx = lineBuffer.indexOf("\n")) >= 0) {
                             const rawLine = lineBuffer.slice(0, newlineIdx).replace(/\r/g, "").trim();
@@ -425,28 +430,17 @@
                         }
                     }
                 }
-            } catch (err) {
-                if (!keepReading) {
-                    break;
-                }
-                // Never call disconnectUSB() on read errors (e.g. FramingError, ParityError, BreakError, NetworkError: Break received).
-                const errName = err && err.name ? err.name : "Error";
-                const errMsg = err && err.message ? err.message : String(err);
-                appendSerialLog("warn", "[READ ERR]", `Ignored ${errName}: ${errMsg}; continuing read loop.`);
-                lineBuffer = "";
             } finally {
-                if (reader) {
-                    try {
-                        reader.releaseLock();
-                    } catch (_) {}
-                }
+                try {
+                    reader.releaseLock();
+                } catch (_) {}
                 if (activeReader === reader) {
                     activeReader = null;
                 }
             }
 
             if (keepReading && serialPort) {
-                await delay(50);
+                await delay(40);
             }
         }
     }
@@ -591,9 +585,9 @@
 
                 await sendSerialLine({
                     status: "OK",
-                    transaction_id: existing.txn_id,
                     converted_amount: Number(existing.converted_amount),
-                    rate: Number(existing.rate)
+                    rate: Number(existing.rate),
+                    transaction_id: existing.txn_id
                 });
                 return;
             }
@@ -622,9 +616,9 @@
 
         await sendSerialLine({
             status: "OK",
-            transaction_id: txnId,
             converted_amount: convertedAmount,
-            rate
+            rate,
+            transaction_id: txnId
         });
 
         footerStatus.textContent = `ESP32 USB conversion ${txnId}: ${inputAmount.toFixed(2)} ${fromCode} -> ${convertedAmount.toFixed(2)} ${toCode}`;
