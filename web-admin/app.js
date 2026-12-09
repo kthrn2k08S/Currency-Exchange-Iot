@@ -75,12 +75,10 @@
     let logCount = 0;
 
     // Web Serial state
+    const textEncoder = new TextEncoder();
     let serialPort = null;
     let keepReading = false;
     let activeReader = null;
-    let activePipeClosed = null;
-    let serialWriter = null;
-    let writableStreamClosed = null;
     let serialWriteChain = Promise.resolve();
 
     function normalizeBaseUrl(raw) {
@@ -244,7 +242,7 @@
             footerStatus.textContent = `Live FX rates updated (${Object.keys(cleaned).length} currencies via open.er-api.com).`;
 
             // If USB is already connected when user refreshes rates, push updated currency list to ESP32.
-            if (serialPort && serialWriter) {
+            if (serialPort && serialPort.writable) {
                 await sendCurrencyListOverSerial();
             }
         } catch (err) {
@@ -306,20 +304,16 @@
                 flowControl: "none"
             });
 
-            // Prevent DTR/RTS from holding ESP32 in reset or toggling EN/BOOT unexpectedly.
+            // Prevent DTR/RTS from holding ESP32 in reset or dropping the link.
             try {
                 await port.setSignals({ dataTerminalReady: false, requestToSend: false });
             } catch (sigErr) {
-                appendSerialLog("warn", "[USB]", `setSignals skipped by driver: ${sigErr.message}`);
+                appendSerialLog("warn", "[USB]", `setSignals skipped: ${sigErr.name}: ${sigErr.message}`);
             }
 
             serialPort = port;
             keepReading = true;
             serialWriteChain = Promise.resolve();
-
-            const textEncoder = new TextEncoderStream();
-            writableStreamClosed = textEncoder.writable.pipeTo(port.writable).catch(() => {});
-            serialWriter = textEncoder.readable.getWriter();
 
             usbToggleBtn.textContent = "Disconnect USB";
             usbToggleBtn.classList.add("connected");
@@ -327,7 +321,7 @@
             appendSerialLog("info", "[USB]", "Connected @ 115200 baud (8N1, flowControl=none, DTR/RTS=false).");
             footerStatus.textContent = "ESP32 USB Serial connected at 115200 baud. Listening for JSON requests...";
 
-            // Start resilient reader loop (does not disconnect on transient boot/framing errors).
+            // Start resilient raw Uint8Array reader loop.
             readSerialLoop();
 
             // Give ESP32 a brief settle window after port open, then push the full sorted currency list.
@@ -339,12 +333,17 @@
         } catch (err) {
             serialPort = null;
             keepReading = false;
-            setBadge(usbStatusBadge, "USB: DISCONNECTED", "badge-err");
+            const errName = err && err.name ? err.name : "Error";
+            const errMsg = err && err.message ? err.message : String(err || "Unknown error");
+            const errDetail = `${errName}: ${errMsg}`;
+
             if (err && err.name === "NotFoundError") {
+                setBadge(usbStatusBadge, "USB: DISCONNECTED", "badge-err");
                 footerStatus.textContent = "USB port selection cancelled.";
             } else {
-                appendSerialLog("err", "[USB]", `Open failed: ${err ? err.message : "Unknown error"}`);
-                footerStatus.textContent = `USB connection error: ${err ? err.message : "Unknown error"}`;
+                setBadge(usbStatusBadge, `USB ERR: ${errDetail}`, "badge-err");
+                appendSerialLog("err", "[OPEN ERR]", errDetail);
+                footerStatus.textContent = `USB open failed — ${errDetail}`;
             }
         } finally {
             usbToggleBtn.disabled = false;
@@ -373,26 +372,8 @@
         activeReader = null;
 
         try {
-            if (activePipeClosed) {
-                await activePipeClosed.catch(() => {});
-            }
+            await serialWriteChain.catch(() => {});
         } catch (_) {}
-        activePipeClosed = null;
-
-        try {
-            if (serialWriter) {
-                await serialWriter.close().catch(() => {});
-                serialWriter.releaseLock();
-            }
-        } catch (_) {}
-        serialWriter = null;
-
-        try {
-            if (writableStreamClosed) {
-                await writableStreamClosed.catch(() => {});
-            }
-        } catch (_) {}
-        writableStreamClosed = null;
 
         try {
             if (portToClose) {
@@ -409,6 +390,7 @@
     }
 
     async function readSerialLoop() {
+        const decoder = new TextDecoder("utf-8", { fatal: false });
         let lineBuffer = "";
 
         while (keepReading && serialPort) {
@@ -417,22 +399,19 @@
                 continue;
             }
 
-            const textDecoder = new TextDecoderStream();
-            const pipePromise = serialPort.readable.pipeTo(textDecoder.writable).catch((pipeErr) => {
-                return pipeErr;
-            });
-            activePipeClosed = pipePromise;
-            const reader = textDecoder.readable.getReader();
-            activeReader = reader;
-
+            let reader = null;
             try {
+                reader = serialPort.readable.getReader();
+                activeReader = reader;
+
                 while (keepReading && serialPort) {
                     const { value, done } = await reader.read();
                     if (done) {
                         break;
                     }
-                    if (value) {
-                        lineBuffer += value;
+                    if (value && value.length > 0) {
+                        const chunkText = decoder.decode(value, { stream: true });
+                        lineBuffer += chunkText;
                         let newlineIdx;
                         while ((newlineIdx = lineBuffer.indexOf("\n")) >= 0) {
                             const rawLine = lineBuffer.slice(0, newlineIdx).replace(/\r/g, "").trim();
@@ -450,31 +429,24 @@
                 if (!keepReading) {
                     break;
                 }
-                // Catch and ignore non-fatal framing/break/parity/overrun errors during ESP32 boot/reboot.
-                const errName = err && err.name ? err.name : "";
+                // Never call disconnectUSB() on read errors (e.g. FramingError, ParityError, BreakError, NetworkError: Break received).
+                const errName = err && err.name ? err.name : "Error";
                 const errMsg = err && err.message ? err.message : String(err);
-                if (errName === "NetworkError" && !serialPort.readable) {
-                    appendSerialLog("err", "[USB]", `Device lost (${errMsg}).`);
-                    await cleanupSerialDisconnect("ESP32 USB device disconnected.");
-                    break;
-                }
-                appendSerialLog("warn", "[BOOT/FRAMING]", `Ignored transient serial error (${errName || "Error"}: ${errMsg}); keeping port open.`);
+                appendSerialLog("warn", "[READ ERR]", `Ignored ${errName}: ${errMsg}; continuing read loop.`);
                 lineBuffer = "";
             } finally {
-                try {
-                    reader.releaseLock();
-                } catch (_) {}
+                if (reader) {
+                    try {
+                        reader.releaseLock();
+                    } catch (_) {}
+                }
                 if (activeReader === reader) {
                     activeReader = null;
-                }
-                await pipePromise.catch(() => {});
-                if (activePipeClosed === pipePromise) {
-                    activePipeClosed = null;
                 }
             }
 
             if (keepReading && serialPort) {
-                await delay(60);
+                await delay(50);
             }
         }
     }
@@ -484,24 +456,31 @@
     }
 
     function sendSerialLine(obj) {
-        if (!serialWriter || !serialPort) {
+        if (!serialPort || !serialPort.writable) {
             return Promise.resolve();
         }
         const jsonLine = JSON.stringify(obj);
-        const payload = jsonLine + "\n";
+        const bytes = textEncoder.encode(jsonLine + "\n");
         serialWriteChain = serialWriteChain
             .then(async () => {
-                if (serialWriter && serialPort) {
-                    await serialWriter.write(payload);
+                if (!serialPort || !serialPort.writable) {
+                    return;
+                }
+                const writer = serialPort.writable.getWriter();
+                try {
+                    await writer.write(bytes);
                     const preview = jsonLine.length > 180
                         ? `${jsonLine.slice(0, 180)}... (${jsonLine.length} bytes)`
                         : jsonLine;
                     appendSerialLog("tx", "[TX]", preview);
+                } finally {
+                    writer.releaseLock();
                 }
             })
             .catch((err) => {
-                appendSerialLog("err", "[TX ERR]", err.message);
-                footerStatus.textContent = `Serial write error: ${err.message}`;
+                const errDetail = `${err && err.name ? err.name : "Error"}: ${err && err.message ? err.message : err}`;
+                appendSerialLog("err", "[TX ERR]", errDetail);
+                footerStatus.textContent = `Serial write error: ${errDetail}`;
             });
         return serialWriteChain;
     }
