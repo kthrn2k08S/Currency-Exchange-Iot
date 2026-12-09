@@ -99,7 +99,7 @@
                         </thead>
                         <tbody id="transactionsBody">
                             <tr>
-                                <td colspan="8" class="empty-cell">No transactions recorded yet. Connect ESP32 via USB or connect local backend.</td>
+                                <td colspan="8" class="empty-cell">No transactions recorded yet. Click 'Connect USB' to link your ESP32.</td>
                             </tr>
                         </tbody>
                     </table>
@@ -126,6 +126,22 @@
                     </div>
                 </div>
             </aside>
+        </section>
+
+        <section class="panel serial-monitor-panel">
+            <div class="panel-header">
+                <button id="toggleMonitorBtn" class="monitor-toggle-btn" type="button" aria-expanded="true">
+                    <span id="monitorChevron">&#9660;</span>
+                    <span>Live Serial Monitor / Debug Log</span>
+                    <span id="monitorCountBadge" class="monitor-count">0</span>
+                </button>
+                <div class="toolbar">
+                    <button id="clearMonitorBtn" class="btn btn-secondary btn-sm" type="button">Clear Log</button>
+                </div>
+            </div>
+            <div id="serialMonitorBody" class="serial-monitor-body">
+                <div id="serialLogOutput" class="serial-log-output" aria-live="polite"></div>
+            </div>
         </section>
     </main>
 

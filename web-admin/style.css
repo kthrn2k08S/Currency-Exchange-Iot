@@ -402,6 +402,87 @@ tbody tr:hover {
     height: 220px;
 }
 
+.serial-monitor-panel {
+    gap: 10px;
+}
+
+.monitor-toggle-btn {
+    background: transparent;
+    border: none;
+    color: var(--text);
+    font-size: 0.95rem;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    padding: 2px 4px;
+}
+
+.monitor-toggle-btn:hover {
+    color: var(--accent);
+}
+
+.monitor-count {
+    background-color: rgba(56, 189, 248, 0.16);
+    color: var(--accent);
+    border-radius: 12px;
+    padding: 2px 8px;
+    font-size: 0.72rem;
+    font-weight: 700;
+}
+
+.btn-sm {
+    padding: 5px 10px;
+    font-size: 0.78rem;
+}
+
+.serial-monitor-body.collapsed {
+    display: none;
+}
+
+.serial-log-output {
+    background-color: #090f1d;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    height: 180px;
+    overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.8rem;
+    line-height: 1.45;
+}
+
+.log-entry {
+    word-break: break-all;
+    margin-bottom: 3px;
+}
+
+.log-ts {
+    color: #64748b;
+    margin-right: 6px;
+}
+
+.log-rx {
+    color: #38bdf8;
+}
+
+.log-tx {
+    color: #34d399;
+}
+
+.log-info {
+    color: #cbd5e1;
+}
+
+.log-warn {
+    color: #fbbf24;
+}
+
+.log-err {
+    color: #fb7185;
+}
+
 .footer-bar {
     background-color: var(--surface-dark);
     border-top: 1px solid var(--border);

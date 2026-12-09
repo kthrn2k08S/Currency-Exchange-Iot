@@ -5,11 +5,17 @@
     const PINNED_CURRENCIES = ["USD", "INR", "EUR", "GBP", "JPY", "AED"];
     const FALLBACK_RATES = {
         USD: 1.0,
-        INR: 84.0,
+        INR: 84.5,
         EUR: 0.92,
         GBP: 0.79,
         JPY: 150.0,
-        AED: 3.6725
+        AED: 3.6725,
+        AUD: 1.53,
+        CAD: 1.39,
+        CHF: 0.88,
+        CNY: 7.24,
+        SGD: 1.34,
+        SAR: 3.75
     };
 
     const STORAGE_URL_KEY = "kiosk_admin_tunnel_url";
@@ -23,6 +29,7 @@
     const DEFAULT_API_KEY = "kiosk-demo-key-2026";
     const POLL_INTERVAL_MS = 3000;
     const FETCH_TIMEOUT_MS = 7000;
+    const MAX_LOG_LINES = 250;
 
     const usbToggleBtn = document.getElementById("usbToggleBtn");
     const syncRatesBtn = document.getElementById("syncRatesBtn");
@@ -48,6 +55,13 @@
     const transactionsBody = document.getElementById("transactionsBody");
     const footerStatus = document.getElementById("footerStatus");
 
+    const toggleMonitorBtn = document.getElementById("toggleMonitorBtn");
+    const monitorChevron = document.getElementById("monitorChevron");
+    const monitorCountBadge = document.getElementById("monitorCountBadge");
+    const clearMonitorBtn = document.getElementById("clearMonitorBtn");
+    const serialMonitorBody = document.getElementById("serialMonitorBody");
+    const serialLogOutput = document.getElementById("serialLogOutput");
+
     let currentRates = { ...FALLBACK_RATES };
     let localSerialTransactions = [];
     let backendTransactions = [];
@@ -58,14 +72,15 @@
     let backendPollInFlight = false;
     let targetBarChart = null;
     let pairPieChart = null;
+    let logCount = 0;
 
     // Web Serial state
     let serialPort = null;
-    let serialReader = null;
+    let keepReading = false;
+    let activeReader = null;
+    let activePipeClosed = null;
     let serialWriter = null;
-    let readableStreamClosed = null;
     let writableStreamClosed = null;
-    let serialDisconnecting = false;
     let serialWriteChain = Promise.resolve();
 
     function normalizeBaseUrl(raw) {
@@ -87,20 +102,63 @@
         el.className = `status-badge ${mode}`;
     }
 
+    function appendSerialLog(level, tag, message) {
+        if (!serialLogOutput) {
+            return;
+        }
+        const now = new Date();
+        const pad2 = (n) => String(n).padStart(2, "0");
+        const pad3 = (n) => String(n).padStart(3, "0");
+        const ts = `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}.${pad3(now.getMilliseconds())}`;
+
+        const row = document.createElement("div");
+        row.className = `log-entry log-${level}`;
+
+        const tsSpan = document.createElement("span");
+        tsSpan.className = "log-ts";
+        tsSpan.textContent = `[${ts}]`;
+
+        const msgSpan = document.createElement("span");
+        msgSpan.textContent = `${tag} ${message}`;
+
+        row.appendChild(tsSpan);
+        row.appendChild(msgSpan);
+        serialLogOutput.appendChild(row);
+
+        while (serialLogOutput.childElementCount > MAX_LOG_LINES) {
+            serialLogOutput.removeChild(serialLogOutput.firstElementChild);
+        }
+        serialLogOutput.scrollTop = serialLogOutput.scrollHeight;
+
+        logCount += 1;
+        if (monitorCountBadge) {
+            monitorCountBadge.textContent = String(logCount);
+        }
+    }
+
     function loadPersistedState() {
         tunnelUrlInput.value = localStorage.getItem(STORAGE_URL_KEY) || DEFAULT_TUNNEL_URL;
         apiKeyInput.value = localStorage.getItem(STORAGE_API_KEY) || DEFAULT_API_KEY;
 
+        let loadedCached = false;
         try {
             const cachedRatesRaw = localStorage.getItem(STORAGE_FX_RATES_KEY);
             if (cachedRatesRaw) {
                 const parsed = JSON.parse(cachedRatesRaw);
                 if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
                     currentRates = parsed;
+                    loadedCached = true;
                 }
             }
         } catch (_) {
             currentRates = { ...FALLBACK_RATES };
+        }
+
+        // Seed built-in fallback table into localStorage if none exists yet so offline mode never fails.
+        if (!loadedCached) {
+            try {
+                localStorage.setItem(STORAGE_FX_RATES_KEY, JSON.stringify(FALLBACK_RATES));
+            } catch (_) {}
         }
 
         try {
@@ -182,10 +240,17 @@
 
             setBadge(ratesStatusBadge, `FX Rates: LIVE (${Object.keys(cleaned).length})`, "badge-ok");
             refreshMergedView();
+            appendSerialLog("info", "[INFO]", `Synced ${Object.keys(cleaned).length} live USD FX rates.`);
             footerStatus.textContent = `Live FX rates updated (${Object.keys(cleaned).length} currencies via open.er-api.com).`;
+
+            // If USB is already connected when user refreshes rates, push updated currency list to ESP32.
+            if (serialPort && serialWriter) {
+                await sendCurrencyListOverSerial();
+            }
         } catch (err) {
             const count = Object.keys(currentRates).length;
             setBadge(ratesStatusBadge, `FX Rates: CACHED (${count})`, "badge-warn");
+            appendSerialLog("warn", "[WARN]", `Offline/rate fetch skipped (${err.message}); using ${count} cached rates.`);
             footerStatus.textContent = `Using cached FX rates (${count} currencies) — live fetch skipped: ${err.message}`;
         } finally {
             clearTimeout(timer);
@@ -202,11 +267,14 @@
             usbToggleBtn.disabled = true;
             usbToggleBtn.title = "Web Serial API requires Google Chrome or Microsoft Edge";
             setBadge(usbStatusBadge, "USB: UNSUPPORTED BROWSER", "badge-warn");
+            appendSerialLog("warn", "[WARN]", "Web Serial API is unavailable in this browser. Use Chrome or Edge.");
             return false;
         }
+
         navigator.serial.addEventListener("disconnect", (event) => {
             if (serialPort && event.target === serialPort) {
-                cleanupSerialDisconnect("ESP32 USB cable disconnected.");
+                appendSerialLog("err", "[USB]", "Physical USB cable unplugged.");
+                cleanupSerialDisconnect("ESP32 USB cable unplugged.");
             }
         });
         return true;
@@ -218,13 +286,13 @@
             return;
         }
         if (serialPort) {
-            await disconnectUsb();
+            await disconnectUSB();
             return;
         }
-        await connectUsb();
+        await connectUSB();
     }
 
-    async function connectUsb() {
+    async function connectUSB() {
         usbToggleBtn.disabled = true;
         setBadge(usbStatusBadge, "USB: SELECTING PORT...", "badge-warn");
 
@@ -234,32 +302,48 @@
                 baudRate: 115200,
                 dataBits: 8,
                 stopBits: 1,
-                parity: "none"
+                parity: "none",
+                flowControl: "none"
             });
 
+            // Prevent DTR/RTS from holding ESP32 in reset or toggling EN/BOOT unexpectedly.
+            try {
+                await port.setSignals({ dataTerminalReady: false, requestToSend: false });
+            } catch (sigErr) {
+                appendSerialLog("warn", "[USB]", `setSignals skipped by driver: ${sigErr.message}`);
+            }
+
             serialPort = port;
-            serialDisconnecting = false;
+            keepReading = true;
+            serialWriteChain = Promise.resolve();
 
             const textEncoder = new TextEncoderStream();
-            writableStreamClosed = textEncoder.writable.pipeTo(port.writable);
+            writableStreamClosed = textEncoder.writable.pipeTo(port.writable).catch(() => {});
             serialWriter = textEncoder.readable.getWriter();
-
-            const textDecoder = new TextDecoderStream();
-            readableStreamClosed = port.readable.pipeTo(textDecoder.writable);
-            serialReader = textDecoder.readable.getReader();
 
             usbToggleBtn.textContent = "Disconnect USB";
             usbToggleBtn.classList.add("connected");
             setBadge(usbStatusBadge, "USB: CONNECTED @ 115200", "badge-ok");
-            footerStatus.textContent = "ESP32 USB Serial connected at 115200 baud (8N1). Listening for JSON requests...";
+            appendSerialLog("info", "[USB]", "Connected @ 115200 baud (8N1, flowControl=none, DTR/RTS=false).");
+            footerStatus.textContent = "ESP32 USB Serial connected at 115200 baud. Listening for JSON requests...";
 
+            // Start resilient reader loop (does not disconnect on transient boot/framing errors).
             readSerialLoop();
+
+            // Give ESP32 a brief settle window after port open, then push the full sorted currency list.
+            setTimeout(() => {
+                if (serialPort === port && keepReading) {
+                    sendCurrencyListOverSerial();
+                }
+            }, 200);
         } catch (err) {
             serialPort = null;
+            keepReading = false;
             setBadge(usbStatusBadge, "USB: DISCONNECTED", "badge-err");
             if (err && err.name === "NotFoundError") {
                 footerStatus.textContent = "USB port selection cancelled.";
             } else {
+                appendSerialLog("err", "[USB]", `Open failed: ${err ? err.message : "Unknown error"}`);
                 footerStatus.textContent = `USB connection error: ${err ? err.message : "Unknown error"}`;
             }
         } finally {
@@ -267,31 +351,33 @@
         }
     }
 
-    async function disconnectUsb() {
-        serialDisconnecting = true;
+    async function disconnectUSB() {
+        keepReading = false;
         usbToggleBtn.disabled = true;
+        appendSerialLog("info", "[USB]", "Disconnecting USB port...");
         await cleanupSerialDisconnect("ESP32 USB disconnected.");
         usbToggleBtn.disabled = false;
     }
 
     async function cleanupSerialDisconnect(message) {
+        keepReading = false;
         const portToClose = serialPort;
         serialPort = null;
 
         try {
-            if (serialReader) {
-                await serialReader.cancel().catch(() => {});
-                serialReader.releaseLock();
+            if (activeReader) {
+                await activeReader.cancel().catch(() => {});
+                activeReader.releaseLock();
             }
         } catch (_) {}
-        serialReader = null;
+        activeReader = null;
 
         try {
-            if (readableStreamClosed) {
-                await readableStreamClosed.catch(() => {});
+            if (activePipeClosed) {
+                await activePipeClosed.catch(() => {});
             }
         } catch (_) {}
-        readableStreamClosed = null;
+        activePipeClosed = null;
 
         try {
             if (serialWriter) {
@@ -323,49 +409,118 @@
     }
 
     async function readSerialLoop() {
-        let buffer = "";
-        try {
-            while (serialReader && serialPort) {
-                const { value, done } = await serialReader.read();
-                if (done) {
-                    break;
-                }
-                if (value) {
-                    buffer += value;
-                    let newlineIndex;
-                    while ((newlineIndex = buffer.indexOf("\n")) >= 0) {
-                        const rawLine = buffer.slice(0, newlineIndex).replace(/\r/g, "").trim();
-                        buffer = buffer.slice(newlineIndex + 1);
-                        if (rawLine.length > 0) {
-                            await handleIncomingSerialLine(rawLine);
+        let lineBuffer = "";
+
+        while (keepReading && serialPort) {
+            if (!serialPort.readable) {
+                await delay(50);
+                continue;
+            }
+
+            const textDecoder = new TextDecoderStream();
+            const pipePromise = serialPort.readable.pipeTo(textDecoder.writable).catch((pipeErr) => {
+                return pipeErr;
+            });
+            activePipeClosed = pipePromise;
+            const reader = textDecoder.readable.getReader();
+            activeReader = reader;
+
+            try {
+                while (keepReading && serialPort) {
+                    const { value, done } = await reader.read();
+                    if (done) {
+                        break;
+                    }
+                    if (value) {
+                        lineBuffer += value;
+                        let newlineIdx;
+                        while ((newlineIdx = lineBuffer.indexOf("\n")) >= 0) {
+                            const rawLine = lineBuffer.slice(0, newlineIdx).replace(/\r/g, "").trim();
+                            lineBuffer = lineBuffer.slice(newlineIdx + 1);
+                            if (rawLine.length > 0) {
+                                await handleIncomingSerialLine(rawLine);
+                            }
+                        }
+                        if (lineBuffer.length > 32768) {
+                            lineBuffer = "";
                         }
                     }
-                    if (buffer.length > 32768) {
-                        buffer = "";
-                    }
+                }
+            } catch (err) {
+                if (!keepReading) {
+                    break;
+                }
+                // Catch and ignore non-fatal framing/break/parity/overrun errors during ESP32 boot/reboot.
+                const errName = err && err.name ? err.name : "";
+                const errMsg = err && err.message ? err.message : String(err);
+                if (errName === "NetworkError" && !serialPort.readable) {
+                    appendSerialLog("err", "[USB]", `Device lost (${errMsg}).`);
+                    await cleanupSerialDisconnect("ESP32 USB device disconnected.");
+                    break;
+                }
+                appendSerialLog("warn", "[BOOT/FRAMING]", `Ignored transient serial error (${errName || "Error"}: ${errMsg}); keeping port open.`);
+                lineBuffer = "";
+            } finally {
+                try {
+                    reader.releaseLock();
+                } catch (_) {}
+                if (activeReader === reader) {
+                    activeReader = null;
+                }
+                await pipePromise.catch(() => {});
+                if (activePipeClosed === pipePromise) {
+                    activePipeClosed = null;
                 }
             }
-        } catch (err) {
-            if (!serialDisconnecting) {
-                await cleanupSerialDisconnect(`USB Serial read ended: ${err.message}`);
+
+            if (keepReading && serialPort) {
+                await delay(60);
             }
         }
     }
 
+    function delay(ms) {
+        return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
     function sendSerialLine(obj) {
-        if (!serialWriter) {
+        if (!serialWriter || !serialPort) {
             return Promise.resolve();
         }
-        const line = JSON.stringify(obj) + "\n";
+        const jsonLine = JSON.stringify(obj);
+        const payload = jsonLine + "\n";
         serialWriteChain = serialWriteChain
-            .then(() => serialWriter ? serialWriter.write(line) : undefined)
+            .then(async () => {
+                if (serialWriter && serialPort) {
+                    await serialWriter.write(payload);
+                    const preview = jsonLine.length > 180
+                        ? `${jsonLine.slice(0, 180)}... (${jsonLine.length} bytes)`
+                        : jsonLine;
+                    appendSerialLog("tx", "[TX]", preview);
+                }
+            })
             .catch((err) => {
-                footerStatus.textContent = `Serial write failed: ${err.message}`;
+                appendSerialLog("err", "[TX ERR]", err.message);
+                footerStatus.textContent = `Serial write error: ${err.message}`;
             });
         return serialWriteChain;
     }
 
+    async function sendCurrencyListOverSerial() {
+        const currencies = getSortedCurrencyCodes();
+        await sendSerialLine({ status: "OK", currencies });
+        footerStatus.textContent = `Sent ${currencies.length} currencies to ESP32 over USB Serial.`;
+    }
+
     async function handleIncomingSerialLine(rawLine) {
+        appendSerialLog("rx", "[RX]", rawLine);
+
+        // Plain-text command support ("GET_CURRENCIES")
+        if (rawLine.toUpperCase() === "GET_CURRENCIES") {
+            await sendCurrencyListOverSerial();
+            return;
+        }
+
         // Ignore ESP32 ROM bootloader / debug non-JSON text lines.
         if (!rawLine.startsWith("{")) {
             return;
@@ -384,22 +539,20 @@
             return;
         }
 
-        const action = req.action ? String(req.action).trim().toLowerCase() : "";
+        const cmdOrAction = String(req.action || req.cmd || "").trim().toLowerCase();
 
         if (
-            action === "get_currencies" ||
-            action === "currencies" ||
-            action === "list_currencies" ||
-            action === "listcurrencies"
+            cmdOrAction === "get_currencies" ||
+            cmdOrAction === "currencies" ||
+            cmdOrAction === "list_currencies" ||
+            cmdOrAction === "listcurrencies"
         ) {
-            const currencies = getSortedCurrencyCodes();
-            await sendSerialLine({ status: "OK", currencies });
-            footerStatus.textContent = `Sent ${currencies.length} currencies to ESP32 over USB Serial.`;
+            await sendCurrencyListOverSerial();
             return;
         }
 
-        if (action && action !== "exchange" && action !== "convert") {
-            await sendSerialLine({ status: "ERROR", error: `Unsupported action: ${req.action}` });
+        if (cmdOrAction && cmdOrAction !== "exchange" && cmdOrAction !== "convert") {
+            await sendSerialLine({ status: "ERROR", error: `Unsupported command/action: ${req.action || req.cmd}` });
             return;
         }
 
@@ -497,23 +650,27 @@
 
         footerStatus.textContent = `ESP32 USB conversion ${txnId}: ${inputAmount.toFixed(2)} ${fromCode} -> ${convertedAmount.toFixed(2)} ${toCode}`;
 
-        // Best-effort sync to optional local Java backend if connected
+        // Completely silent/non-blocking optional sync if user connected a local Java backend.
         if (backendConnected) {
             syncTransactionToBackend(record).catch(() => {});
         }
     }
 
     async function syncTransactionToBackend(record) {
-        await apiFetch("/api/exchange", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                fromCurrency: record.from_currency,
-                toCurrency: record.to_currency,
-                amount: record.amount,
-                requestId: record.request_id || `webusb-${record.txn_id}-${Date.now()}`
-            })
-        });
+        try {
+            await apiFetch("/api/exchange", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    fromCurrency: record.from_currency,
+                    toCurrency: record.to_currency,
+                    amount: record.amount,
+                    requestId: record.request_id || `webusb-${record.txn_id}-${Date.now()}`
+                })
+            });
+        } catch (_) {
+            // Never disrupt Web Serial or UI if optional backend is unavailable.
+        }
     }
 
     // ==================== Optional Local Java Backend ====================
@@ -596,11 +753,11 @@
         } catch (err) {
             backendConnected = false;
             backendTransactions = [];
-            if (err.status === 401) {
+            if (err.status === 401 && isManualClick) {
                 setBadge(apiStatusBadge, "Backend: INVALID KEY", "badge-err");
             } else if (isManualClick) {
-                setBadge(apiStatusBadge, "Backend: OFFLINE", "badge-err");
-                footerStatus.textContent = `Optional backend unreachable (${getBaseUrl()}): ${err.name === "AbortError" ? "Timed out" : err.message}. Standalone Web Serial mode remains active.`;
+                setBadge(apiStatusBadge, "Backend: OFFLINE", "badge-neutral");
+                footerStatus.textContent = `Optional backend offline (${getBaseUrl()}). Standalone Web Serial mode remains active.`;
             } else {
                 setBadge(apiStatusBadge, "Backend: STANDALONE", "badge-neutral");
             }
@@ -944,6 +1101,7 @@
         localSerialTransactions = [];
         saveLocalSerialTransactions();
         refreshMergedView();
+        appendSerialLog("info", "[INFO]", "Cleared local Web Serial transaction history.");
         footerStatus.textContent = "Cleared local Web Serial transaction history from browser storage.";
     }
 
@@ -1018,10 +1176,30 @@
     exportCsvBtn.addEventListener("click", exportCsv);
     clearHistoryBtn.addEventListener("click", clearLocalHistory);
 
+    if (toggleMonitorBtn && serialMonitorBody) {
+        toggleMonitorBtn.addEventListener("click", () => {
+            const collapsed = serialMonitorBody.classList.toggle("collapsed");
+            toggleMonitorBtn.setAttribute("aria-expanded", String(!collapsed));
+            if (monitorChevron) {
+                monitorChevron.textContent = collapsed ? "\u25B6" : "\u25BC";
+            }
+        });
+    }
+
+    if (clearMonitorBtn && serialLogOutput) {
+        clearMonitorBtn.addEventListener("click", () => {
+            serialLogOutput.innerHTML = "";
+            logCount = 0;
+            if (monitorCountBadge) {
+                monitorCountBadge.textContent = "0";
+            }
+        });
+    }
+
     fetchLiveFxRates();
 
-    // Only auto-connect to optional backend if user previously saved a custom tunnel URL;
-    // otherwise stay silently in standalone mode unless user clicks Connect / Test.
+    // Only auto-poll optional backend if user previously saved a custom tunnel URL;
+    // otherwise remain silently in standalone mode until Connect / Test is clicked.
     const savedUrl = localStorage.getItem(STORAGE_URL_KEY);
     if (savedUrl && savedUrl !== DEFAULT_TUNNEL_URL) {
         testAndPollBackend(false);
