@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Smart Currency Exchange Kiosk — USB Serial &amp; Web Admin</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js" defer></script>
+    <script src="app.js" defer></script>
+</head>
+<body>
+    <header class="header-bar">
+        <div class="brand-group">
+            <h1>Smart Currency Exchange Kiosk</h1>
+            <p class="subtitle">Standalone Web Serial USB Kiosk &amp; Optional Backend Telemetry</p>
+        </div>
+
+        <div class="usb-controls">
+            <button id="usbToggleBtn" class="btn btn-usb" type="button">Connect USB</button>
+            <button id="syncRatesBtn" class="btn btn-secondary" type="button">Sync Live Rates</button>
+        </div>
+
+        <div class="connection-controls">
+            <div class="input-group">
+                <label for="tunnelUrlInput">Optional Backend URL</label>
+                <input id="tunnelUrlInput" type="url" placeholder="http://localhost:8000" autocomplete="off">
+            </div>
+            <div class="input-group api-key-group">
+                <label for="apiKeyInput">X-Api-Key</label>
+                <input id="apiKeyInput" type="password" placeholder="kiosk-demo-key-2026" autocomplete="off">
+            </div>
+            <button id="connectBtn" class="btn btn-primary" type="button">Connect / Test</button>
+        </div>
+
+        <div class="status-group">
+            <span id="usbStatusBadge" class="status-badge badge-err">USB: DISCONNECTED</span>
+            <span id="ratesStatusBadge" class="status-badge badge-warn">FX Rates: LOADING</span>
+            <span id="apiStatusBadge" class="status-badge badge-neutral">Backend: STANDALONE</span>
+        </div>
+    </header>
+
+    <div id="browserNotice" class="browser-notice hidden" role="alert">
+        <strong>Web Serial API not detected:</strong> Direct USB connection to the ESP32 requires
+        <strong>Google Chrome</strong> or <strong>Microsoft Edge</strong> on desktop (served over HTTPS or localhost).
+        Dashboard viewing and live FX rates still work normally.
+    </div>
+
+    <main class="container">
+        <section class="kpi-grid" aria-label="Key Performance Indicators">
+            <article class="kpi-card">
+                <span class="kpi-label">TOTAL TRANSACTIONS</span>
+                <strong id="kpiTotalTxns" class="kpi-value">0</strong>
+                <span class="kpi-sub">Web Serial &amp; Backend conversions</span>
+            </article>
+            <article class="kpi-card">
+                <span class="kpi-label">TOTAL VOLUME (INR)</span>
+                <strong id="kpiTotalVolumeInr" class="kpi-value">&#8377; 0.00</strong>
+                <span class="kpi-sub">Normalized at live FX rates</span>
+            </article>
+            <article class="kpi-card">
+                <span class="kpi-label">ACTIVE CURRENCIES</span>
+                <strong id="kpiActiveCurrencies" class="kpi-value">0</strong>
+                <span class="kpi-sub">ISO 4217 live FX rates</span>
+            </article>
+            <article class="kpi-card">
+                <span class="kpi-label">TOP CURRENCY PAIR</span>
+                <strong id="kpiTopPair" class="kpi-value">&mdash;</strong>
+                <span id="kpiTopPairSub" class="kpi-sub">No transactions yet</span>
+            </article>
+        </section>
+
+        <section class="dashboard-grid">
+            <div class="panel transactions-panel">
+                <div class="panel-header">
+                    <h2>Live Transactions</h2>
+                    <div class="toolbar">
+                        <input id="searchInput" type="search" placeholder="Search Txn ID, currency, source...">
+                        <select id="currencyFilter" aria-label="Filter by currency">
+                            <option value="ALL">All Currencies</option>
+                        </select>
+                        <button id="exportCsvBtn" class="btn btn-accent" type="button">Export CSV</button>
+                        <button id="clearHistoryBtn" class="btn btn-danger" type="button">Clear History</button>
+                    </div>
+                </div>
+
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Txn ID</th>
+                                <th>Source</th>
+                                <th>From</th>
+                                <th>Input Amount</th>
+                                <th>To</th>
+                                <th>Converted Amount</th>
+                                <th>Rate</th>
+                                <th>Timestamp</th>
+                            </tr>
+                        </thead>
+                        <tbody id="transactionsBody">
+                            <tr>
+                                <td colspan="8" class="empty-cell">No transactions recorded yet. Connect ESP32 via USB or connect local backend.</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <aside class="panel analytics-panel">
+                <div class="panel-header">
+                    <h2>Analytics Breakdown</h2>
+                    <span class="panel-hint">Live Dashboard</span>
+                </div>
+                <div class="charts-stack">
+                    <div class="chart-box">
+                        <h3>Transactions by Target Currency</h3>
+                        <div class="canvas-wrap">
+                            <canvas id="targetCurrencyChart"></canvas>
+                        </div>
+                    </div>
+                    <div class="chart-box">
+                        <h3>Currency Pair Share</h3>
+                        <div class="canvas-wrap">
+                            <canvas id="pairShareChart"></canvas>
+                        </div>
+                    </div>
+                </div>
+            </aside>
+        </section>
+    </main>
+
+    <footer class="footer-bar">
+        <span id="footerStatus">Ready — standalone mode active.</span>
+        <span class="footer-right">Web Serial 115200 baud &bull; open.er-api.com</span>
+    </footer>
+</body>
+</html>
